@@ -510,22 +510,22 @@ def main() -> None:
 
     app = build_app()
 
-    if cfg.warmup_on_start:
-        # 预热是进程级动作，不放 Starlette 钩子（1.x 已移除 on_startup）。
-        # 用后台线程跑独立事件循环：绝不阻塞端口监听，也不与 uvicorn 循环互相干扰。
-        import threading
+    # 预热必须跑在 **uvicorn 自己的事件循环** 上。
+    # 曾经用独立线程 + 新循环跑预热，结果浏览器对象在 A 循环创建、
+    # 请求时在 B 循环使用，报 "Future attached to a different loop"。
+    server = uvicorn.Server(uvicorn.Config(
+        app, host="0.0.0.0", port=cfg.verify_port, log_level="info"))
 
-        def _warm_thread():
-            wl = asyncio.new_event_loop()
-            asyncio.set_event_loop(wl)
-            try:
-                wl.run_until_complete(_warmup_once())
-            finally:
-                wl.close()
+    _orig_startup = server.startup
 
-        threading.Thread(target=_warm_thread, name="warmup", daemon=True).start()
+    async def _startup_with_warmup(*args, **kwargs):
+        await _orig_startup(*args, **kwargs)
+        if cfg.warmup_on_start:
+            # 后台任务，不阻塞启动；失败只记日志
+            asyncio.create_task(_warmup_once())
 
-    uvicorn.run(app, host="0.0.0.0", port=cfg.verify_port, log_level="info")
+    server.startup = _startup_with_warmup
+    server.run()
 
 
 if __name__ == "__main__":
