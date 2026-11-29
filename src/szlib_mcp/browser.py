@@ -73,6 +73,36 @@ class BrowserManager:
                 pass
             self._pw = None
 
+    def is_running(self) -> bool:
+        return self._browser is not None
+
+    def _state_file(self):
+        return self.cfg.state_dir / "storage_state.json"
+
+    async def save_state(self, key: str = "default") -> bool:
+        """把当前上下文的 cookie/localStorage 落盘，供下次启动恢复。
+
+        普通浏览器重开就是带着 cookie 的；把登录态持久化比每次冷启动
+        重新登录更接近真人行为，也少一次认证事件。
+        """
+        s = self._sessions.get(key)
+        if s is None:
+            print(f"[browser] 无会话 {key}，跳过落盘", flush=True)
+            return False
+        try:
+            path = self._state_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            await s.ctx.storage_state(path=str(path))
+            try:
+                path.chmod(0o600)      # 等价于登录凭据，收紧权限
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            print(f"[browser] storage_state 落盘失败: {type(e).__name__}: {e}",
+                  flush=True)
+            return False
+
     async def get(self, key: str = "default") -> SessionContext:
         """取得（或创建）某会话键的隔离上下文。"""
         async with self._lock:
@@ -82,9 +112,20 @@ class BrowserManager:
                 s.touch()
                 return s
             await self.start()
-            ctx = await self._browser.new_context(
-                user_agent=UA, locale="zh-CN",
-                viewport={"width": 1400, "height": 950})
+            # 有落盘的登录态就带上，避免冷启动重新登录（像浏览器重开一样）
+            st_path = self._state_file()
+            kw = {}
+            if st_path.exists():
+                kw["storage_state"] = str(st_path)
+            try:
+                ctx = await self._browser.new_context(
+                    user_agent=UA, locale="zh-CN",
+                    viewport={"width": 1400, "height": 950}, **kw)
+            except Exception:
+                # 落盘状态损坏/不兼容时退回干净上下文
+                ctx = await self._browser.new_context(
+                    user_agent=UA, locale="zh-CN",
+                    viewport={"width": 1400, "height": 950})
             page = await ctx.new_page()
             s = SessionContext(key=key, ctx=ctx, page=page)
             self._sessions[key] = s

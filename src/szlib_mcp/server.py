@@ -60,6 +60,7 @@ async def _is_logged_in(page, portal: str) -> bool:
 
 async def _do_login(sess, creds: dict[str, str]) -> tuple[bool, str]:
     """在会话上下文里完成登录。返回 (成功, 说明)。"""
+    log(f"[login] 执行自动登录 user={creds.get('username', '?')}")
     page = sess.page
     await page.goto(f"{cfg.portal}/auth/login", timeout=90000,
                     wait_until="domcontentloaded")
@@ -280,6 +281,7 @@ async def _rate_limited_search(sess, query: str, limit: int) -> dict:
                 await asyncio.sleep(wait)
             res = await duxiu.search(sess.page, cfg.portal, query, limit=limit,
                                      db_id=cfg.db_ids["duxiu"])
+            _touch_activity()        # 只有真实检索才算活跃
         finally:
             _last_search_at = time.time()
             _search_lock.release()
@@ -290,6 +292,97 @@ async def _rate_limited_search(sess, query: str, limit: int) -> dict:
     if res.get("ok"):
         _cache_put(ck, res)
     return res
+
+
+# ---------------- 活跃度 / 休眠 / 保活 ----------------
+#
+# 设计目标（用户要求）：
+#   · 真实检索之后"维护若干小时"，期间低频探活保持登录态
+#   · 超过 idle_stop_minutes 没有任何真实检索 → 休眠：关浏览器、停所有网络
+#   · 绝不做 24 小时持续请求
+#
+# 关键：活跃度只由**真实检索**刷新（_touch），保活本身不推时钟，
+# 否则保活会把自己永远续命，永远不休眠。
+
+_ACTIVITY_FILE = cfg.state_dir / "activity.json"
+
+
+def _load_activity() -> float:
+    try:
+        return float(json.loads(_ACTIVITY_FILE.read_text(encoding="utf-8"))["last_activity"])
+    except Exception:
+        return 0.0
+
+
+_last_activity = _load_activity()
+
+
+def _touch_activity() -> None:
+    global _last_activity
+    _last_activity = time.time()
+    try:
+        _ACTIVITY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _ACTIVITY_FILE.write_text(
+            json.dumps({"last_activity": _last_activity}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _idle_seconds() -> float:
+    return time.time() - _last_activity if _last_activity else float("inf")
+
+
+def _is_dormant() -> bool:
+    return _idle_seconds() > cfg.idle_stop_minutes * 60
+
+
+async def _lifecycle_loop() -> None:
+    """活跃期低频保活；空闲超阈值就休眠（关浏览器、停网络）。
+
+    以 60s 为粒度轮询，保证"该休眠"能在一分钟内被发现——
+    否则保活要睡 30-50 分钟，休眠判定会被拖到下一轮。
+    """
+    fails = 0
+    next_probe = time.time() + random.uniform(
+        cfg.keepalive_min_minutes, cfg.keepalive_max_minutes) * 60
+
+    while True:
+        await asyncio.sleep(60)
+
+        if _is_dormant():
+            if browsers.is_running():
+                await browsers.save_state()
+                await browsers.stop()
+                log("[lifecycle] 空闲超阈值，进入休眠：已关闭浏览器，停止一切网络活动")
+            fails = 0
+            continue
+
+        if time.time() < next_probe:
+            continue
+        next_probe = time.time() + random.uniform(
+            cfg.keepalive_min_minutes, cfg.keepalive_max_minutes) * 60
+
+        try:
+            sess = await browsers.get("default")
+            ok = await _is_logged_in(sess.page, cfg.portal)
+            sess.logged_in = bool(ok)
+            if ok:
+                fails = 0
+                log("[lifecycle] 探活：会话正常")
+            elif fails < 2 and cfg.has_credentials:
+                fails += 1
+                log(f"[lifecycle] 会话失效，自动重登（本轮第 {fails} 次）")
+                await ensure_session("default")
+                await browsers.save_state()
+            else:
+                fails += 1
+                log("[lifecycle] 多次失败，暂停自动重登，等下一次真实请求触发")
+        except AuthRequired:
+            fails += 1
+            log("[lifecycle] 需要人工登录，暂停自动保活")
+        except Exception as e:
+            fails += 1
+            log(f"[lifecycle] 探活异常: {type(e).__name__}: {str(e)[:80]}")
 
 
 async def _warmup_once() -> None:
@@ -309,6 +402,9 @@ async def _warmup_once() -> None:
                 return
         ok = await _is_logged_in(sess.page, cfg.portal)
         sess.logged_in = bool(ok)
+        if ok:
+            await browsers.save_state()      # 持久化登录态
+            _touch_activity()                # 从此刻起算"维护若干小时"
         log(f"[warmup] 完成 logged_in={ok}")
     except Exception as e:
         log(f"[warmup] 失败（不影响服务）: {type(e).__name__}: {str(e)[:80]}")
@@ -520,6 +616,8 @@ def main() -> None:
 
     async def _startup_with_warmup(*args, **kwargs):
         await _orig_startup(*args, **kwargs)
+        # 生命周期循环常驻（休眠时会自己停网络）
+        asyncio.create_task(_lifecycle_loop())
         if cfg.warmup_on_start:
             # 后台任务，不阻塞启动；失败只记日志
             asyncio.create_task(_warmup_once())
