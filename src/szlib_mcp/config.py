@@ -82,6 +82,14 @@ class Config:
     # 串行化检索：同一账号并发检索是典型爬虫特征，这里强制排队。
     serialize_searches: bool = True
 
+    # 全新部署时的预热宽限期（分钟）。没有历史活跃记录时不直接给满
+    # idle_stop，而是只激活这么久——避免"装好没人用也扫 4 小时"。
+    warmup_grace_minutes: int = 30
+
+    # 每天自动登录次数上限。防止崩溃重启/风控页导致反复认证，
+    # 那是账号被锁、被判机器人的最主要原因。
+    max_daily_logins: int = 5
+
     min_request_interval: float = 3.0
 
     portal: str = "https://er.szlib.org.cn:8899"
@@ -121,6 +129,8 @@ class Config:
             cfg.context_ttl_minutes = cfg.idle_stop_minutes
         cfg.warmup_on_start = _env_bool("SZLIB_WARMUP_ON_START", True)
         cfg.serialize_searches = _env_bool("SZLIB_SERIALIZE_SEARCHES", True)
+        cfg.warmup_grace_minutes = _env_int("SZLIB_WARMUP_GRACE_MINUTES", 30)
+        cfg.max_daily_logins = _env_int("SZLIB_MAX_DAILY_LOGINS", 5)
 
         cfg.portal = _env_str("SZLIB_PORTAL", cfg.portal).rstrip("/")
         for key, env_name, default in (

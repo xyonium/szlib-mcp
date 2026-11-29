@@ -60,7 +60,13 @@ async def _is_logged_in(page, portal: str) -> bool:
 
 async def _do_login(sess, creds: dict[str, str]) -> tuple[bool, str]:
     """在会话上下文里完成登录。返回 (成功, 说明)。"""
-    log(f"[login] 执行自动登录 user={creds.get('username', '?')}")
+    if _login_budget_left() <= 0:
+        raise AuthRequired(
+            f"今日自动登录已达上限（{cfg.max_daily_logins} 次），"
+            "为避免账号被风控已停止自动登录，请人工确认")
+    used = _bump_login_count()
+    log(f"[login] 执行自动登录 user={creds.get('username', '?')} "
+        f"(今日第 {used}/{cfg.max_daily_logins} 次)")
     page = sess.page
     await page.goto(f"{cfg.portal}/auth/login", timeout=90000,
                     wait_until="domcontentloaded")
@@ -282,6 +288,7 @@ async def _rate_limited_search(sess, query: str, limit: int) -> dict:
             res = await duxiu.search(sess.page, cfg.portal, query, limit=limit,
                                      db_id=cfg.db_ids["duxiu"])
             _touch_activity()        # 只有真实检索才算活跃
+            await browsers.save_state()   # 会话可能被上游续期，顺手落盘
         finally:
             _last_search_at = time.time()
             _search_lock.release()
@@ -292,6 +299,43 @@ async def _rate_limited_search(sess, query: str, limit: int) -> dict:
     if res.get("ok"):
         _cache_put(ck, res)
     return res
+
+
+# ---------------- 每日登录上限 ----------------
+#
+# 崩溃循环 / 风控页会让服务反复自动登录，这是账号被锁、被判机器人
+# 最常见的原因。这里按天计数并落盘，超限就不再自动登录。
+
+_LOGIN_COUNT_FILE = cfg.state_dir / "login_count.json"
+
+
+def _load_login_count() -> tuple[str, int]:
+    try:
+        d = json.loads(_LOGIN_COUNT_FILE.read_text(encoding="utf-8"))
+        return str(d.get("date", "")), int(d.get("count", 0))
+    except Exception:
+        return "", 0
+
+
+def _bump_login_count() -> int:
+    today = time.strftime("%Y-%m-%d")
+    day, n = _load_login_count()
+    n = 0 if day != today else n
+    n += 1
+    try:
+        _LOGIN_COUNT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _LOGIN_COUNT_FILE.write_text(
+            json.dumps({"date": today, "count": n}), encoding="utf-8")
+    except Exception:
+        pass
+    return n
+
+
+def _login_budget_left() -> int:
+    day, n = _load_login_count()
+    today = time.strftime("%Y-%m-%d")
+    used = n if day == today else 0
+    return max(0, cfg.max_daily_logins - used)
 
 
 # ---------------- 活跃度 / 休眠 / 保活 ----------------
@@ -317,15 +361,27 @@ def _load_activity() -> float:
 _last_activity = _load_activity()
 
 
+
+def _save_activity() -> None:
+    try:
+        _ACTIVITY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _ACTIVITY_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"last_activity": _last_activity}), encoding="utf-8")
+        tmp.replace(_ACTIVITY_FILE)          # 原子替换
+    except Exception:
+        pass
+
+
 def _touch_activity() -> None:
     global _last_activity
     _last_activity = time.time()
-    try:
-        _ACTIVITY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _ACTIVITY_FILE.write_text(
-            json.dumps({"last_activity": _last_activity}), encoding="utf-8")
-    except Exception:
-        pass
+    _save_activity()
+if _last_activity == 0:
+    # 全新部署：给一个短宽限（默认 30 分钟），而不是完整 idle_stop。
+    # 只给一次并落盘——之后即使反复重启也不会再无偿续命。
+    _last_activity = time.time() - max(
+        0, cfg.idle_stop_minutes - cfg.warmup_grace_minutes) * 60
+    _save_activity()
 
 
 def _idle_seconds() -> float:
@@ -392,6 +448,10 @@ async def _warmup_once() -> None:
     而检索才是频率敏感、最容易被判定为爬虫的行为。
     失败只记日志，不影响服务启动。
     """
+    if _is_dormant():
+        log("[warmup] 距上次真实检索已超阈值，跳过预热（保持零网络）")
+        return
+
     try:
         sess = await browsers.get("default")
         if not sess.logged_in:
@@ -404,7 +464,8 @@ async def _warmup_once() -> None:
         sess.logged_in = bool(ok)
         if ok:
             await browsers.save_state()      # 持久化登录态
-            _touch_activity()                # 从此刻起算"维护若干小时"
+        # 注意：预热**不**刷新活跃度。活跃度只由真实检索刷新，
+        # 否则每次容器重启都会无偿续命 4 小时、期间白扫 6-8 次。
         log(f"[warmup] 完成 logged_in={ok}")
     except Exception as e:
         log(f"[warmup] 失败（不影响服务）: {type(e).__name__}: {str(e)[:80]}")
@@ -623,6 +684,22 @@ def main() -> None:
             asyncio.create_task(_warmup_once())
 
     server.startup = _startup_with_warmup
+
+    _orig_shutdown = server.shutdown
+
+    async def _shutdown_with_flush(*args, **kwargs):
+        # 停止时先把登录态落盘，再关浏览器，避免丢掉被续期后的 cookie
+        try:
+            await browsers.save_state()
+        except Exception:
+            pass
+        try:
+            await browsers.stop()
+        except Exception:
+            pass
+        await _orig_shutdown(*args, **kwargs)
+
+    server.shutdown = _shutdown_with_flush
     server.run()
 
 
